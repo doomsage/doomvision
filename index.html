@@ -350,6 +350,26 @@ const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 const clamp = (v,a,b) => Math.min(b, Math.max(a, v));
 const lerp = (a,b,t) => a + (b-a)*t;
+/* One Euro filter: steady when still, quick when moving */
+class LowPass{
+  constructor(){ this.y = null; }
+  filter(x, a){ this.y = this.y === null ? x : a*x + (1-a)*this.y; return this.y; }
+}
+class OneEuro{
+  constructor(minCutoff=1.2, beta=.02, dCutoff=1){
+    this.minCutoff = minCutoff; this.beta = beta; this.dCutoff = dCutoff;
+    this.xf = new LowPass(); this.dxf = new LowPass(); this.last = null;
+  }
+  alpha(cutoff, dt){ const tau = 1/(2*Math.PI*cutoff); return 1/(1 + tau/Math.max(1e-4, dt)); }
+  filter(x, dt){
+    if(this.last === null){ this.last = x; this.xf.filter(x, 1); this.dxf.filter(0, 1); return x; }
+    const dx = (x - this.last) / Math.max(1e-4, dt);
+    this.last = x;
+    const edx = this.dxf.filter(dx, this.alpha(this.dCutoff, dt));
+    const cutoff = this.minCutoff + this.beta*Math.abs(edx);
+    return this.xf.filter(x, this.alpha(cutoff, dt));
+  }
+}
 const qs = new URLSearchParams(location.search);
 const DEMO = qs.has('demo');
 const SKIP = qs.has('skip');
@@ -430,7 +450,12 @@ function sizeCanvases(){
   W2 = W; H2 = H;
 }
 sizeCanvases();
-addEventListener('resize', () => { sizeCanvases(); onResize(); });
+let lastW = innerWidth, lastH = innerHeight;
+addEventListener('resize', () => {
+  if(Math.abs(innerWidth-lastW) < 2 && Math.abs(innerHeight-lastH) < 120) return;
+  lastW = innerWidth; lastH = innerHeight;
+  sizeCanvases(); onResize();
+});
 
 function setChip(t, live){
   $('#chipT').textContent = t;
@@ -500,24 +525,63 @@ const dust = new THREE.Points(dustGeo, dustMat);
 glScene.add(dust);
 
 /* ---------------- phone orientation -> camera ---------------- */
-let ori = null, oriOK = false, haveOri = false;
-const qT = new THREE.Quaternion(), qz = new THREE.Quaternion(), E = new THREE.Euler();
-const q1 = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2);
-addEventListener('deviceorientation', e => { if(e.alpha != null && e.beta != null){ ori = e; haveOri = true; } });
-addEventListener('deviceorientationabsolute', e => { if(e.alpha != null && e.beta != null){ ori = e; haveOri = true; } });
 
-let driftT = 0;
-function updateCamera(dt){
-  if(ori){
+/* World anchoring: the screen is fixed at a point in the room. We read the phone's
+   fused orientation, filter it hard, and rotate the camera by how much it moved
+   since the screen was placed. No raw gyro integration, so it cannot drift. */
+class AngleTrack{
+  constructor(minCutoff=1.0, beta=.25){ this.f = new OneEuro(minCutoff, beta); this.prev = null; }
+  filter(deg, dt){
+    let r = deg * Math.PI/180;
+    if(this.prev !== null){
+      while(r - this.prev > Math.PI) r -= Math.PI*2;
+      while(this.prev - r > Math.PI) r += Math.PI*2;
+    }
+    this.prev = r;
+    return this.f.filter(r, dt);
+  }
+  reset(){ this.f = new OneEuro(1.0,.25); this.prev = null; }
+}
+const trkA = new AngleTrack(), trkB = new AngleTrack(), trkG = new AngleTrack();
+const DEAD = 0.0017;                    /* ~0.1 degree: a resting phone never moves the view */
+const qNow = new THREE.Quaternion(), qRef = new THREE.Quaternion();
+const E2 = new THREE.Euler(), q1b = new THREE.Quaternion(-Math.SQRT1_2,0,0,Math.SQRT1_2), qzb = new THREE.Quaternion();
+let oriRaw = null, lastOriT = 0, oriSeen = false;
+
+function readOrientation(e){
+  if(e.alpha == null || e.beta == null || e.gamma == null) return;
+  oriRaw = {a:e.alpha, b:e.beta, g:e.gamma};
+  oriSeen = true;
+}
+addEventListener('deviceorientation', readOrientation);
+addEventListener('deviceorientationabsolute', readOrientation);
+
+function orientationQuat(e, dt, q){
+  const d = Math.PI/180;
+  const so = ((screen.orientation && screen.orientation.angle) || window.orientation || 0) * d;
+  E2.set(trkB.filter(e.b, dt), trkA.filter(e.a, dt), -trkG.filter(e.g, dt), 'YXZ');
+  q.setFromEuler(E2); q.multiply(q1b); q.multiply(qzb.setFromAxisAngle(Z, -so));
+  return q;
+}
+function captureReference(){
+  if(oriRaw){
     const d = Math.PI/180;
     const so = ((screen.orientation && screen.orientation.angle) || window.orientation || 0) * d;
-    E.set(ori.beta*d, ori.alpha*d, -ori.gamma*d, 'YXZ');
-    qT.setFromEuler(E); qT.multiply(q1); qT.multiply(qz.setFromAxisAngle(Z, -so));
-    if(camera.quaternion.angleTo(qT) > .002) camera.quaternion.slerp(qT, .35);
-  } else if(!DEMO) {
-    driftT += dt;
-    const yaw = Math.sin(driftT*.16)*.035, pitch = Math.sin(driftT*.21)*.015;
-    camera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
+    E2.set(oriRaw.b*d, oriRaw.a*d, -oriRaw.g*d, 'YXZ');
+    qRef.setFromEuler(E2); qRef.multiply(q1b); qRef.multiply(qzb.setFromAxisAngle(Z, -so));
+  } else qRef.identity();
+  trkA.reset(); trkB.reset(); trkG.reset();
+  lastOriT = 0;
+  camera.quaternion.identity(); camera.updateMatrixWorld();
+}
+function updateCamera(){
+  if(oriRaw){
+    const now = performance.now();
+    const dt = lastOriT ? Math.min(.2, (now - lastOriT)/1000) : 1/60;
+    lastOriT = now;
+    orientationQuat(oriRaw, dt, qNow);
+    const rel = qRef.clone().invert().multiply(qNow);     /* rotation since placement */
+    if(camera.quaternion.angleTo(rel) > DEAD) camera.quaternion.slerp(rel, .3);
   }
   camera.updateMatrixWorld();
 }
@@ -570,7 +634,7 @@ function baseDist(){
   const dH = 437 * f / Math.max(200, H*.62);
   return Math.max(dW, dH);
 }
-let pvScale = 1, pvPlaced = false, pvVisible = true, ytLoaded = false;
+let pvScale = 1, pvPlaced = false, pvVisible = true, ytLoaded = false, placedOnce = false;
 let ytPlaying = false, ytMuted = true, ytId = 'LXb3EKWsInQ';
 
 function ytSrc(id){
@@ -599,7 +663,7 @@ function paintPlay(){
   $('[data-act="play"]').classList.toggle('on', ytPlaying);
 }
 function ytToggle(){
-  if(!pvPlaced) placeInFront(true);
+  if(!pvPlaced) placeInFront(false);
   ytPlaying = !ytPlaying;
   ytCmd(ytPlaying ? 'playVideo' : 'pauseVideo');
   paintPlay(); tone(ytPlaying?520:380, .07, 'triangle', .05);
@@ -608,13 +672,16 @@ function ytToggle(){
 
 /* placement */
 function placeInFront(animate){
+  const entrance = !!animate && !placedOnce;   /* the fly-in plays once per session */
+  placedOnce = true;
+  captureReference();          /* the screen always lands dead ahead of where he is looking */
   const f = fwd();
   pvObj.position.copy(camera.position).addScaledVector(f, baseDist());
   pvObj.position.y += 30;
   pvObj.quaternion.copy(camera.quaternion);
   pvPlaced = true; pvVisible = true; pvEl.hidden = false;
   if(!ytLoaded){ ytLoaded = true; setTimeout(()=>{ if(!ytFrame.src) ytLoad(ytId, 'Costa Rica in 4K'); }, 520); }
-  if(animate){
+  if(entrance){
     pvScale = .55;
     applyScale();
     const t0 = performance.now();
@@ -628,6 +695,8 @@ function placeInFront(animate){
     setTimeout(()=>pvBoot.classList.add('gone'), 1500);
     whoosh(); buzz([12,30,10]);
     toast('Screen placed in front of you');
+  } else {
+    applyScale();
   }
 }
 function applyScale(){
@@ -813,6 +882,7 @@ const MP_BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
 let hl = null, modelState = 'idle', lastVideoT = -1;
 let hands = [];
 let skelOn = true;
+let TEST_HANDS = null;   /* verification hook: feed synthetic landmarks */
 
 async function loadModel(){
   if(modelState === 'ready' || modelState === 'loading') return;
@@ -857,14 +927,16 @@ const CONN = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,1
 
 const handState = new Map();
 const PINCH_ON = .42, PINCH_OFF = .62;
-let twoHand = null, menuHold = 0, lastMenu = 0, lastInteract = 0;
+const ARM_MS = 150, GRAB_COOLDOWN = 320, TWO_HAND_ARM = 220;
+let twoHand = null, lastMenu = 0, lastInteract = 0, grabCoolUntil = 0;
+const twoHandF = new OneEuro(1.2, .02);
 
 function screenRay(x, y){
   const ray = new THREE.Raycaster();
   ray.setFromCamera(new THREE.Vector2((x/W)*2-1, -(y/H)*2+1), camera);
   return ray.ray;
 }
-/* a fixed plane through the screen, facing the camera at grab time: stable while dragging */
+/* a plane fixed at grab time, so the drag can never chase its own result */
 function grabPlane(){
   return new THREE.Plane().setFromNormalAndCoplanarPoint(fwd().clone().negate(), pvObj.position.clone());
 }
@@ -875,85 +947,123 @@ function hitOnPlane(ray, plane, refDist){
   if(!isFinite(d) || d < refDist*.35 || d > refDist*2.6) return null;
   return hit;
 }
+/* stable identity: MediaPipe can swap the order of the two hands between frames */
+function orderedHands(list){
+  const out = [], byHand = {};
+  list.forEach(h => {
+    const hand = h.handed || 'Right';
+    (byHand[hand] = byHand[hand] || []).push(h);
+  });
+  for(const hand of Object.keys(byHand)){
+    byHand[hand].sort((a,b) => a.lm[0].x - b.lm[0].x);
+    byHand[hand].forEach((h, slot) => out.push({key: hand + slot, h}));
+  }
+  return out;
+}
 
 function handleHands(list){
-  const seen = new Set();
   const now = performance.now();
   const tips = [];
+  const seen = new Set();
 
-  list.forEach((h, i) => {
-    const lm = h.lm, handed = h.handed || 'Right';
-    const key = handed + i;
+  for(const {key, h} of orderedHands(list)){
     seen.add(key);
-    const st = handState.get(key) || {pinching:false, grab:null, tapEl:null, t0:0, moved:0, menuT:0};
-    handState.set(key, st);
+    let st = handState.get(key);
+    if(!st){ st = {pinch:false, t0:0, grab:null, tapEl:null, moved:0, menuT:0, armed:false, f:null, lastT:0}; handState.set(key, st); }
 
-    const scale = Math.max(.001, dist3(lm[0], lm[9]));
-    const ratio = dist3(lm[4], lm[8]) / scale;
+    const raw = h.lm;
+    const dtH = st.lastT ? Math.min(.2, (now - st.lastT)/1000) : 1/30;
+    st.lastT = now;
+    if(!st.f) st.f = raw.map(() => ({x:new OneEuro(1.2,.02), y:new OneEuro(1.2,.02)}));
+    const lm = raw.map((p,i) => ({x: st.f[i].x.filter(p.x, dtH), y: st.f[i].y.filter(p.y, dtH), z: p.z}));
+    const handScale = Math.max(.001, dist3(lm[0], lm[9]));
+    const ratio = dist3(lm[4], lm[8]) / handScale;
     const [sx, sy] = camToScreen(lm[8].x, lm[8].y);
     const [tx, ty] = camToScreen(lm[4].x, lm[4].y);
     const px = (sx+tx)/2, py = (sy+ty)/2;
     tips.push({x:sx, y:sy, px, py, ratio, lm});
 
-    const was = st.pinching;
+    const was = st.pinch;
     const is = was ? ratio < PINCH_OFF : ratio < PINCH_ON;
 
-    if(is && !was){                     /* pinch start */
-      st.t0 = now; st.moved = 0; st.tapEl = null;
-      const el = document.elementFromPoint(px, py);
-      const inside = el && pvEl.contains(el);
-      if(pvVisible && pvPlaced && inside){
-        const plane = grabPlane();
-        const dist0 = pvObj.position.distanceTo(camera.position);
-        const hit = hitOnPlane(screenRay(px, py), plane, dist0);
-        const btn = el.closest('button');
-        if(btn){ st.tapEl = btn; }
-        else if(hit){ st.grab = {plane, dist0, offset: pvObj.position.clone().sub(hit)}; stopHints(); }
-        tone(660,.05,'triangle',.05); buzz(10);
-      } else {
-        tone(440,.04,'sine',.03);
+    if(is && !was){                       /* pinch start: arm, do not grab yet */
+      st.t0 = now; st.moved = 0; st.tapEl = null; st.grab = null;
+      st.armed = now > grabCoolUntil;
+      tone(500,.03,'sine',.025);
+    }
+
+    /* a pinch only becomes a grab once it has been held: jitter cannot re-grab */
+    if(is && st.armed && now - st.t0 >= ARM_MS){
+      st.armed = false;
+      if(pvVisible && pvPlaced && now > grabCoolUntil){
+        const el = document.elementFromPoint(px, py);
+        if(el && pvEl.contains(el)){
+          const btn = el.closest('button');
+          if(btn){ st.tapEl = btn; }
+          else {
+            const plane = grabPlane();
+            const dist0 = pvObj.position.distanceTo(camera.position);
+            const hit = hitOnPlane(screenRay(px, py), plane, dist0);
+            if(hit){
+              st.grab = {plane, dist0, offset: pvObj.position.clone().sub(hit)};
+              st.lastPx = px; st.lastPy = py;
+              stopHints();
+            }
+          }
+          tone(660,.05,'triangle',.05); buzz(10);
+        }
       }
       lastInteract = now;
     }
 
-    if(is && st.grab){                  /* drag on a plane fixed at grab time */
-      const hit = hitOnPlane(screenRay(px, py), st.grab.plane, st.grab.dist0);
-      if(hit){
-        const want = clampVec(hit.clone().add(st.grab.offset));
-        st.moved += want.distanceTo(pvObj.position);
-        pvObj.position.lerp(want, .6);
-        clampPanel();
-        if(st.moved > 26) { lastInteract = now; }
+    if(is && st.grab){                    /* drag, with a dead zone so a still hand holds still */
+      const jitter = Math.hypot(px - (st.lastPx || 0), py - (st.lastPy || 0));
+      if(jitter > 2.5){
+        const hit = hitOnPlane(screenRay(px, py), st.grab.plane, st.grab.dist0);
+        if(hit){
+          const want = clampVec(hit.clone().add(st.grab.offset));
+          st.moved += want.distanceTo(pvObj.position);
+          pvObj.position.lerp(want, .6);
+          st.lastPx = px; st.lastPy = py;
+          if(st.moved > 26) lastInteract = now;
+        }
       }
     }
 
-    if(!is && was){                     /* release */
-      if(st.tapEl && st.moved < 40 && now - st.t0 < 620){
-        st.tapEl.click();
-        tone(760,.06,'triangle',.05); buzz(14);
+    if(!is && was){                       /* release */
+      if(st.tapEl && st.moved < 40 && now - st.t0 < 700){
+        st.tapEl.click(); tone(760,.06,'triangle',.05); buzz(14);
       }
       st.grab = null; st.tapEl = null;
-      tone(340,.05,'sine',.03);
+      grabCoolUntil = now + GRAB_COOLDOWN;
+      tone(340,.04,'sine',.02);
     }
-    st.pinching = is;
+    st.pinch = is;
 
-    /* open palm -> menu */
+    /* open palm held up opens the menu */
     const ext = [8,12,16,20].filter((t,idx) => dist3(lm[t], lm[0]) > dist3(lm[[6,10,14,18][idx]], lm[0])*1.25).length;
     if(ext >= 4 && !is){
       if(!st.menuT) st.menuT = now;
-      if(now - st.menuT > 850 && now - lastMenu > 4000 && !is && modelState==='ready'){
-        lastMenu = now; openSheet(); buzz(18);
-      }
+      if(now - st.menuT > 900 && now - lastMenu > 5000 && modelState === 'ready'){ lastMenu = now; openSheet(); buzz(18); }
     } else st.menuT = 0;
-  });
+  }
 
-  /* two-hand resize */
-  const pinching = list.filter((h,i) => { const st = handState.get((h.handed||'Right')+i); return st && st.pinching && st.grab; });
-  if(pinching.length === 2){
-    const [a,b] = pinching;
-    const d = Math.hypot(a.lm[8].x-b.lm[8].x, a.lm[8].y-b.lm[8].y);
-    if(!twoHand) twoHand = {d, s: pvScale};
-    else setScale(twoHand.s * (d / Math.max(.02, twoHand.d)));
+  /* two hands: resize, armed only once both have settled, and rate limited */
+  const grabbing = orderedHands(list).filter(o => { const st = handState.get(o.key); return st && st.pinch && st.grab; });
+  if(grabbing.length === 2){
+    const [a, b] = grabbing;
+    const sa = handState.get(a.key), sb = handState.get(b.key);
+    const rawD = Math.hypot(a.h.lm[8].x - b.h.lm[8].x, a.h.lm[8].y - b.h.lm[8].y);
+    const d = twoHandF.filter(rawD, 1/30);
+    const settled = Math.min(sa.t0, sb.t0);
+    if(!twoHand){
+      if(now - settled > TWO_HAND_ARM) twoHand = {d, s: pvScale, lastD: d};
+    } else if(Math.abs(d - twoHand.lastD) > .004){
+      twoHand.lastD = d;
+      const target = clamp(twoHand.s * (d / Math.max(.02, twoHand.d)), .45, 2.4);
+      const step = clamp(target - pvScale, -pvScale*.05, pvScale*.05);
+      if(Math.abs(step) > .003) setScale(pvScale + step);
+    }
   } else twoHand = null;
 
   for(const k of [...handState.keys()]) if(!seen.has(k)) handState.delete(k);
@@ -1059,15 +1169,6 @@ function demoFrame(now){
 let started = false, running = false;
 const setIntroSt = t => { const el = $('#introSt'); if(el) el.textContent = t; };
 
-async function askOrientation(){
-  try{
-    if(typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function'){
-      const r = await DeviceOrientationEvent.requestPermission();
-      oriOK = r === 'granted';
-    }
-  }catch(e){}
-}
-
 function enterWorld(){
   const intro = $('#intro');
   intro.classList.add('gone');
@@ -1103,7 +1204,6 @@ async function start(){
       setIntroSt('Starting demo');
       startDemo();
     } else {
-      await askOrientation();
       await openCam(facing);
       setIntroSt('Loading hand tracking');
       loadModel();
@@ -1122,18 +1222,19 @@ $('#startBtn').addEventListener('click', start);
 /* ============================================================
    main loop
    ============================================================ */
-let lastT = performance.now(), fpsN = 0, fpsT = performance.now();
+let lastT = performance.now(), fpsN = 0, fpsT = performance.now(), lastDetect = 0;
+let offSince = 0, lastOffNote = 0;
 function loop(){
   requestAnimationFrame(loop);
   const now = performance.now();
   const dt = Math.min(.06, (now-lastT)/1000); lastT = now;
 
-  updateCamera(dt);
+  updateCamera();
 
   if(DEMO){
     demoFrame(now);
-  } else if(hl && cam.readyState >= 2 && cam.currentTime !== lastVideoT){
-    lastVideoT = cam.currentTime;
+  } else if(hl && cam.readyState >= 2 && cam.currentTime !== lastVideoT && now - lastDetect >= 33){
+    lastVideoT = cam.currentTime; lastDetect = now;
     try{
       const r = hl.detectForVideo(cam, now);
       hands = (r.landmarks || []).map((lm, i) => ({
@@ -1144,6 +1245,7 @@ function loop(){
     }catch(e){}
   }
 
+  if(TEST_HANDS !== null) hands = TEST_HANDS;
   const tips = handleHands(hands);
   drawHands(tips);
 
@@ -1157,6 +1259,18 @@ function loop(){
   cssR.render(scene, camera);
   glR.render(glScene, camera);
 
+  if(pvPlaced && pvVisible){
+    const [sx, sy, sz] = toScreen(pvObj.position);
+    const off = sz > 1 || sx < -40 || sx > W+40 || sy < -40 || sy > H+40;
+    if(off){
+      if(!offSince) offSince = now;
+      else if(now - offSince > 2600 && now - lastOffNote > 12000){
+        lastOffNote = now;
+        toast('Screen is out of view. Tap Place to bring it back.', 2600);
+      }
+    } else { offSince = 0; }
+  }
+
   fpsN++;
   if(now - fpsT > 600){
     $('#fps').textContent = Math.round(fpsN*1000/(now-fpsT));
@@ -1166,6 +1280,7 @@ function loop(){
 
 /* debug handle for verification */
 window.__dv = {camera, pvObj, scene, placeInFront, setScale, ytLoad, hands:()=>hands,
+  setTestHands: v => { TEST_HANDS = v; },
   state:()=>({placed:pvPlaced, visible:pvVisible, scale:pvScale, model:modelState, demo:DEMO, running})};
 
 /* auto-start demo when asked for, for quick previews */
