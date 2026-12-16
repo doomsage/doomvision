@@ -563,7 +563,13 @@ const ytFrame = pvEl.querySelector('#yt');
 const pvPlayB = pvEl.querySelector('#pvPlayB');
 const pvMuteB = pvEl.querySelector('#pvMuteB');
 
-const BASE_DIST = 1250;
+/* where the screen sits by default: as wide as a phone allows, as tall as a laptop allows */
+function baseDist(){
+  const f = focal();
+  const dW = 560 * f / Math.max(200, W*.86);
+  const dH = 437 * f / Math.max(200, H*.62);
+  return Math.max(dW, dH);
+}
 let pvScale = 1, pvPlaced = false, pvVisible = true, ytLoaded = false;
 let ytPlaying = false, ytMuted = true, ytId = 'LXb3EKWsInQ';
 
@@ -603,7 +609,7 @@ function ytToggle(){
 /* placement */
 function placeInFront(animate){
   const f = fwd();
-  pvObj.position.copy(camera.position).addScaledVector(f, BASE_DIST);
+  pvObj.position.copy(camera.position).addScaledVector(f, baseDist());
   pvObj.position.y += 30;
   pvObj.quaternion.copy(camera.quaternion);
   pvPlaced = true; pvVisible = true; pvEl.hidden = false;
@@ -670,7 +676,7 @@ pvBar.addEventListener('pointermove', e => {
   const f = fwd();
   const right = new THREE.Vector3(1,0,0).applyQuaternion(camera.quaternion);
   const up = new THREE.Vector3(0,1,0).applyQuaternion(camera.quaternion);
-  const k = BASE_DIST / focal();
+  const k = pvObj.position.distanceTo(camera.position) / focal();
   pvObj.position.addScaledVector(right, dx*k).addScaledVector(up, -dy*k);
   e.preventDefault();
 });
